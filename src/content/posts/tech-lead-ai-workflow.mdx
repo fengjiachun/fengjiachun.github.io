@@ -44,14 +44,14 @@ I have been building a distributed storage feature this way: 22 of 30 items on t
 
 I run all of these sessions in T3 Code, a desktop app that spawns and messages coding agents across machines. The interface between me and the Tech Lead is deliberately narrow: it sends up options with a recommendation, and I send back a decision.
 
-Boundary-wise, workers push their own branch and open the PR only after the local gate passes and the Tech Lead signs off. All GitHub comments, PR copy review, and tracking-issue updates go strictly through the Tech Lead. Before any branch is pushed from either machine, it has to pass a local review gate built with my open-source tool [review-bridge](https://github.com/fengjiachun/review-bridge), which hands the diff and a written set of requirements to a model from another provider.
+Boundary-wise, workers push their own branch and open the PR only after the local gate passes and the Tech Lead approves it. All GitHub comments, PR copy review, and tracking-issue updates go strictly through the Tech Lead. Before any branch is pushed from either machine, it has to pass a local review gate built with my open-source tool [review-bridge](https://github.com/fengjiachun/review-bridge), which hands the diff and a written set of requirements to a model from another provider.
 
 ## Nine Rules Behind the Workflow
 
 <ThemedDiagram
   light={pillarsLight}
   dark={pillarsDark}
-  alt="Three workflow pillars: Break Down, Verify, and Write Down, supported by a single sign-off baseline"
+  alt="Three workflow pillars: Break Down, Verify, and Write Down, supported by a single approval baseline"
 />
 
 The setup rests on three habits: break work down up front, verify it from independent angles, and write down every lesson. In practice, that turns into nine rules:
@@ -61,7 +61,7 @@ The setup rests on three habits: break work down up front, verify it from indepe
 | 1. Design before coding          | Finish the design doc and tracking issue first. Only assign tasks that are on that list.                            | Settle design debates early so workers are not guessing.          |
 | 2. One worker, one PR            | Give every task its own git worktree and cap the PR at 1,500 lines total.                                           | Small diffs are reviewable and easy to back out.                  |
 | 3. Never review your own code    | The worker that wrote the diff stays out of review. Reviewers see the code, never the author's summary.             | Hand an LLM your conclusion and it will usually just agree.       |
-| 4. Switch methods at each layer  | Self-tests and mutation checks, adversarial review, a cross-provider model, CI, then teammates.                     | Repeating the same check mostly turns up style nits.              |
+| 4. Switch methods at each layer  | Self-tests and mutation checks, multi-angle review with a skeptic, a cross-provider model, CI, then teammates.      | Repeating the same check mostly turns up style nits.              |
 | 5. Show evidence for every claim | Cite `file:line`, give a reachable trigger path for every bug, and mark whether a claim was run, read, or inferred. | Stops vague false alarms like "missing a check here."             |
 | 6. Check docs before asking me   | Look in the design doc first, then the rule files. Only ask me if neither answers, and bring a recommendation.      | **Human attention is the real bottleneck.**                       |
 | 7. Turn corrections into rules   | Every time I correct an agent, write the rule down with why it exists and attach it to every worker's task spec.    | You should not have to say the same thing twice.                  |
@@ -72,44 +72,44 @@ The setup rests on three habits: break work down up front, verify it from indepe
 
 I make the calls, the Tech Lead coordinates and reviews, and workers write code. I put the Tech Lead on the strongest model I have and run workers on a cheaper tier. The local gate isn't a role, but it's listed below for completeness.
 
-| Role       | What it is                                        | Owns                                                                                                                                                                     | Stays out of                                                                                      |
-| ---------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Maintainer | Me                                                | Design trade-offs, merges, choosing reviewers, deciding when a PR is ready for review, and ruling when the local gate fails twice                                        | Writing feature code or reading worker diffs line by line                                         |
-| Tech Lead  | One long-running AI session per feature           | Writing the design doc and tracking issue (I make the trade-off calls), assigning tasks, adversarial review, sign-off before push, GitHub comments, updating the issue   | Making product or design trade-offs on its own, resolving review threads, picking reviewers       |
-| Worker     | One AI session per task, in its own git worktree  | Implementing the change, running tests and mutation checks, running the local gate, pushing its branch once cleared                                                      | Commenting on GitHub or contacting anyone, editing code outside its spec, guessing when unsure    |
-| Local gate | A model from another provider acting as reviewer  | Checking the diff against written requirements, up to two rounds                                                                                                         | Editing code                                                                                      |
+| Role       | What it is                                        | Owns                                                                                                                                                                                                   | Stays out of                                                                                   |
+| ---------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| Maintainer | Me                                                | Design trade-offs, merges, choosing reviewers, deciding when a PR is ready for review, and ruling when the local gate fails twice                                                                      | Writing feature code or reading worker diffs line by line                                      |
+| Tech Lead  | One long-running AI session per feature           | Writing the design doc and tracking issue (I make the trade-off calls), assigning tasks, multi-angle pre-push review, approving pushes, checking PR copy and GitHub replies, updating the issue, reporting back | Making product or design trade-offs on its own, resolving review threads, picking reviewers    |
+| Worker     | One AI session per task, in its own git worktree  | Implementing the change, running tests and mutation checks, running the local gate, pushing its branch once approved                                                                                   | Commenting on GitHub or contacting anyone, editing code outside its spec, guessing when unsure |
+| Local gate | A model from another provider acting as reviewer  | Checking the diff against written requirements, up to two rounds                                                                                                                                       | Editing code                                                                                   |
 
 ## Lifecycle of a Task
 
 <ThemedDiagram
   light={lifecycleLight}
   dark={lifecycleDark}
-  alt="Task lifecycle from spec to merge, with adversarial review and round-1 gate loops back to the worker and a human decision branch after two failed rounds"
+  alt="Task lifecycle from spec to merge, with multi-angle review and round-1 gate loops back to the worker and a human decision branch after two failed rounds"
 />
 
-Steps 2 through 4 often loop a few times. Anything caught in adversarial review, or a round-1 failure at the local gate, goes straight back to the worker. If the local gate still does not pass after two rounds, everything stops and I step in to decide whether to push or revise. Whatever I rule gets appended to the next review's requirements so the gate does not argue the same point again. Once a PR is open, comments from teammate review also go back to Step 2; small fixes skip the local gate.
+Steps 2 through 4 often loop a few times. Anything caught in multi-angle review, or a round-1 failure at the local gate, goes straight back to the worker. If the local gate still does not pass after two rounds, everything stops and I step in to decide whether to push or revise. Whatever I rule gets appended to the next review's requirements so the gate does not argue the same point again. Once a PR is open, comments from teammate review also go back to Step 2; small fixes skip the local gate.
 
 ## Five Layers of Checks
 
 <ThemedDiagram
   light={layersLight}
   dark={layersDark}
-  alt="Five sequential check layers from worker tests and mutation checks through adversarial review, cross-provider local gate, full CI, and teammate review"
+  alt="Five sequential check layers from worker tests and mutation checks through multi-angle review, cross-provider local gate, full CI, and teammate review"
 />
 
 Each PR passes through five checks from top to bottom, and every layer uses a different approach. In Layer 1, workers pair unit tests with mutation checks: they disable or invert each newly added guard one by one and confirm that a test fails. If no test catches a mutation, they say so in the report. A full mutation pass runs once, and follow-up edits only re-check what changed.
 
 Bugs that slip past one method tend to show up when you look at the same code a different way. Most design flaws die at layers 2 and 3, so by the time teammates open the PR, their comments are mostly about naming or logging, with the occasional real bug. Layer 2 does the most work, so it is worth looking at closely.
 
-## Inside Layer 2: Adversarial Review
+## Inside Layer 2: Multi-Angle Review
 
 <ThemedDiagram
   light={adversarialLight}
   dark={adversarialDark}
-  alt="Adversarial review pipeline: diff enters five isolated review lenses, a skeptic agent verifies each finding, and confirmed issues go back to the worker or up to me"
+  alt="Multi-angle review pipeline: diff enters five isolated review lenses, a skeptic agent verifies each finding adversarially, and confirmed issues go back to the worker or up to me"
 />
 
-Before a diff hits the local gate, the Tech Lead runs an adversarial review pass. Five separate agents inspect the diff through different lenses, and none of them see each other's notes. A sixth agent, the **skeptic**, then tries to disprove every finding by re-reading the code itself. Anything the skeptic cannot confirm gets dropped; only surviving findings go back to the worker or up to me.
+Before a diff hits the local gate, the Tech Lead runs a multi-angle review pass. Five separate agents inspect the diff through different lenses, and none of them see each other's notes. A sixth agent, the **skeptic**, then runs an adversarial verification pass, trying to disprove every finding by re-reading the code itself. Anything the skeptic cannot confirm gets dropped; only surviving findings go back to the worker or up to me.
 
 Four lenses run on every PR, and the fifth changes per task:
 
@@ -176,7 +176,7 @@ Every rule exists because something went wrong once. Rules live in files the Tec
 
 ## Ten Lessons
 
-1. **Changing the check method catches real bugs; repeating the same check doesn't.** The three biggest bugs caught in this project all came from different layers: adversarial review caught a design flaw; the local gate (a model from another provider) caught a fix suggested by the Tech Lead that broke something else; a teammate noticed an error path still logged `"success"`. Running another round in the same layer mostly brings back opinions on test style.
+1. **Changing the check method catches real bugs; repeating the same check doesn't.** The three biggest bugs caught in this project all came from different layers: multi-angle review caught a design flaw; the local gate (a model from another provider) caught a fix suggested by the Tech Lead that broke something else; a teammate noticed an error path still logged `"success"`. Running another round in the same layer mostly brings back opinions on test style.
 2. **Nobody reviewed the Tech Lead's instructions.** Worker code goes through three pre-push layers of checks, while instructions from the Tech Lead took effect immediately. Once the Tech Lead told a worker to swap two operations; nobody checked that instruction, and the local gate later caught that it exposed a half-closed state. Now any instruction that changes behavior goes through a skeptic agent first. Wording tweaks don't.
 3. **Review loops quietly bloat PRs.** One PR's tests grew from about 50 lines to 111 purely from two rounds of gate feedback. On an already-approved PR, push only what teammates asked for. Extra cleanups and test ideas from the gate belong in a separate PR.
 4. **Without clear exit rules, review never converges.** Across six local-gate runs over two days, not one passed inside two rounds. Every edit to a test gave the next round something new to critique. A review gate needs severity-based pass rules, or you end up closing every run by hand.
