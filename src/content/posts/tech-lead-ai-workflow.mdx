@@ -32,7 +32,7 @@ import rulesDark from "@/assets/images/tech-lead-ai-workflow/8-rules-dark.png";
 
 When I have a large feature to build, I break it into dozens of small tasks and give each one to its own AI coding session. A single long-running AI session, which I treat as a **Tech Lead**, handles the design doc, hands out work, reviews diffs before they leave my machine, and drafts GitHub comments. I stay out of the code and focus on making decisions.
 
-I have been building a distributed storage feature this way. So far, we have merged 22 of the 30 items on the tracking issue; on the busiest day I opened four new PRs, with five in review at once. This post lays out how the setup works, what goes wrong, and what it costs.
+Each feature gets its own Tech Lead, so I usually coordinate several of them in parallel. On just one of those tracks (a distributed storage feature), we have merged 22 of the 30 items on its tracking issue, with four new PRs opened on its busiest day and five in review at once. This post lays out how a single Tech Lead setup works, what goes wrong, and what it costs.
 
 ## How the Pieces Fit Together
 
