@@ -13,6 +13,7 @@ description: "How one long-running AI Tech Lead session manages dozens of isolat
 ---
 
 import ThemedDiagram from "@/components/ThemedDiagram.astro";
+import RuleCard from "@/components/RuleCard.astro";
 import overviewLight from "@/assets/images/tech-lead-ai-workflow/1-overview.png";
 import overviewDark from "@/assets/images/tech-lead-ai-workflow/1-overview-dark.png";
 import pillarsLight from "@/assets/images/tech-lead-ai-workflow/2-pillars.png";
@@ -176,21 +177,16 @@ Every rule exists because something went wrong once. Rules live in files the Tec
 
 Here is what one of those rule files looks like:
 
-```markdown
-# Rule: Skip local gate for small review fixes
-
-**Why:** Re-running the cross-provider gate after tiny teammate-requested edits
-added extra rounds and bloated test diffs without catching real bugs.
-
-**Scope:** Follow-up edits from teammate comments (renames, log wording,
-comment fixes) that do not change the design.
-
-**Rule:**
-
-- Apply the edit, run the affected tests, and push after Tech Lead review.
-- Re-run the local gate only if the comment changes control flow, state
-  transitions, or external behavior.
-```
+<RuleCard
+  filename="rules/skip-gate-for-small-review-fixes.md"
+  title="Rule: Skip local gate for small review fixes"
+  why="Re-running the cross-provider gate after tiny teammate-requested edits added extra rounds and bloated test diffs without catching real bugs."
+  scope="Follow-up edits from teammate comments (renames, log wording, comment fixes) that do not change the design."
+  rules={[
+    "Apply the edit, run the affected tests, and push after Tech Lead review.",
+    "Re-run the local gate only if the comment changes control flow, state transitions, or external behavior.",
+  ]}
+/>
 
 ## Ten Lessons
 

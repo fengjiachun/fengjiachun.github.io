@@ -1,0 +1,32 @@
+---
+type Props = {
+  filename: string;
+  title: string;
+  why: string;
+  scope: string;
+  rules: string[];
+};
+
+const { filename, title, why, scope, rules } = Astro.props;
+---
+
+<aside
+  class="not-prose border-border bg-muted/25 my-6 overflow-hidden rounded-lg border text-sm leading-relaxed"
+>
+  <div
+    class="border-border bg-muted/50 text-muted-foreground border-b px-4 py-2 text-xs"
+  >
+    {filename}
+  </div>
+  <div class="text-foreground space-y-2.5 px-5 py-4">
+    <p class="font-semibold">{title}</p>
+    <p><strong class="font-semibold">Why:</strong> {why}</p>
+    <p><strong class="font-semibold">Scope:</strong> {scope}</p>
+    <div>
+      <p class="mb-1 font-semibold">Rule:</p>
+      <ul class="marker:text-accent list-disc space-y-1 ps-5">
+        {rules.map(rule => <li>{rule}</li>)}
+      </ul>
+    </div>
+  </div>
+</aside>
