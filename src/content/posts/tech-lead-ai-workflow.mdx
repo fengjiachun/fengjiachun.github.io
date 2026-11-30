@@ -31,7 +31,7 @@ import decisionDark from "@/assets/images/tech-lead-ai-workflow/7-decision-dark.
 import rulesLight from "@/assets/images/tech-lead-ai-workflow/8-rules.png";
 import rulesDark from "@/assets/images/tech-lead-ai-workflow/8-rules-dark.png";
 
-When I have a large feature to build, I break it into dozens of small tasks and give each one to its own AI coding session. A single long-running AI session, which I treat as a **Tech Lead**, handles the design doc, hands out work, reviews diffs before they leave my machine, and drafts GitHub comments. I stay out of the code and focus on making decisions.
+When I have a large feature to build, I break it into dozens of small tasks and give each one to its own AI coding session. A single long-running AI session, which I treat as a **Tech Lead**, handles the design doc, hands out work, reviews diffs before they leave my machine, and keeps the tracking issue up to date. I stay out of the code and focus on making decisions.
 
 Each feature gets its own Tech Lead, so I usually coordinate several of them in parallel. On just one of those tracks (a distributed storage feature), we have merged 22 of the 30 items on its tracking issue, with four new PRs opened on its busiest day and five in review at once. This post lays out how a single Tech Lead setup works, what goes wrong, and what it costs.
 
@@ -45,7 +45,7 @@ Each feature gets its own Tech Lead, so I usually coordinate several of them in 
 
 I run all of these sessions in [T3 Code](https://github.com/pingdotgg/t3code), an open-source desktop app that spawns and messages coding agents across machines. The interface between me and the Tech Lead is deliberately narrow: it sends up options with a recommendation, and I send back a decision.
 
-On a normal run, a worker pushes its branch and opens the PR after the local gate passes and the Tech Lead approves it. There are two exceptions: if the local gate fails two rounds, I step in and can approve a push directly; and small non-behavioral fixes from teammate review comments can skip the local gate after Tech Lead review. All GitHub comments, PR copy checks, and tracking-issue updates go through the Tech Lead. Before a normal push from either machine, the diff has to pass a local review gate built with my open-source tool [review-bridge](https://github.com/fengjiachun/review-bridge), which hands the diff and a written set of requirements to a model from another provider.
+On a normal run, a worker pushes its branch and opens the PR after the local gate passes and the Tech Lead approves it. There are two exceptions: if the local gate fails two rounds, I step in and can approve a push directly; and small non-behavioral fixes from teammate review comments can skip the local gate after Tech Lead review. PR descriptions and tracking-issue updates go through the Tech Lead rather than individual workers. Teammate discussions stay with me; the Tech Lead only posts routine status updates or replies I have approved. Before a normal push from either machine, the diff has to pass a local review gate built with my open-source tool [review-bridge](https://github.com/fengjiachun/review-bridge), which hands the diff and a written set of requirements to a model from another provider.
 
 ## Nine Rules Behind the Workflow
 
@@ -75,8 +75,8 @@ I make the calls, the Tech Lead coordinates and reviews, and workers write code.
 
 | Role       | What it is                                        | Owns                                                                                                                                                                                                   | Stays out of                                                                                   |
 | ---------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| Maintainer | Me                                                | Design trade-offs, merges, choosing reviewers, deciding when a PR is ready for review, and ruling when the local gate fails twice                                                                      | Writing feature code or reading worker diffs line by line                                      |
-| Tech Lead  | One long-running AI session per feature           | Writing the design doc and tracking issue (I make the trade-off calls), assigning tasks, multi-angle pre-push review, approving pushes, checking PR copy and GitHub replies, updating the issue, reporting back | Making product or design trade-offs on its own, resolving review threads, picking reviewers    |
+| Maintainer | Me                                                | Design trade-offs, teammate discussions, merges, choosing reviewers, deciding when a PR is ready for review, and ruling when the local gate fails twice                                                                | Writing feature code or reading worker diffs line by line                                                                  |
+| Tech Lead  | One long-running AI session per feature           | Writing the design doc and tracking issue (I make the trade-off calls), assigning tasks, multi-angle pre-push review, approving pushes, checking PR descriptions, updating the issue, posting approved status updates, reporting back | Making product or design trade-offs on its own, speaking for me in review discussions, resolving review threads, picking reviewers |
 | Worker     | One AI session per task, in its own git worktree  | Implementing the change, running tests and mutation checks, running the local gate, pushing its branch once approved                                                                                   | Commenting on GitHub or contacting anyone, editing code outside its spec, guessing when unsure |
 | Local gate | A model from another provider acting as reviewer  | Checking the diff against written requirements, up to two rounds                                                                                                                                       | Editing code                                                                                   |
 
@@ -129,7 +129,7 @@ A few habits keep this pass from turning into noise:
 - **Tagged evidence.** Every claim needs a `file:line` pointer and an explicit tag: ran it, read it in code, or inferred it.
 - **Tailored fifth lens.** For concurrent flows, the agent traces the orderings that could expose partial state. For a numeric bound (such as a buffer or quota limit), it re-derives the invariants straight from the implementation.
 - **No half-checked reports.** If an agent is not sure about a claim, it runs another test or reads more code before reporting up. I do not want a list of "unverified" worries.
-- **Fact-check the prose too.** Before opening or updating a PR, the Tech Lead checks the draft PR description and every outgoing GitHub sentence against the diff. That has already caught several overstated claims.
+- **Fact-check the PR text too.** Before opening or updating a PR, the Tech Lead checks the draft PR description and any tracking-issue note against the diff. That has already caught several overstated claims.
 - **Lock in settled calls.** Any trade-off I have already approved goes into the next review's requirements so reviewers stop relitigating it.
 
 ## Running Across Two Machines
@@ -159,7 +159,7 @@ When a worker or the Tech Lead hits an open question, it checks the design doc f
 - **Bring a recommendation.** Always list options along with your pick and the trade-offs. Handing me bare choices pushes all the homework back onto me.
 - **Lead with the decision.** Put what you need me to decide at the top, then brief context. Mention the PR number whenever referring to a task, and include full links.
 - **Own mistakes directly.** When backing off an earlier recommendation, say plainly what was wrong instead of brushing past it.
-- **Don't re-ask on pre-approved actions.** Pushes, PR descriptions, and `"Fixed in"` replies go out without asking me once the gate passes and the Tech Lead has reviewed them.
+- **Don't re-ask on pre-approved actions.** Once a change passes review, pushing the branch, updating the PR description, and posting a short `"Fixed in"` status note are pre-approved; only open-ended replies need my sign-off.
 
 ## Where the Rules Come From
 
@@ -171,8 +171,8 @@ When a worker or the Tech Lead hits an open question, it checks the design doc f
 
 Every rule exists because something went wrong once. Rules live in files the Tech Lead loads at startup; it includes the rule set in every worker's task spec and sends newly added rules to running workers as messages. Beyond the limits already mentioned above (the 1,500-line cap, PR numbers in status updates, skipping the gate for small review fixes), a few rules currently in effect:
 
-- Everything posted to GitHub sticks to verified facts or decisions I have approved.
-- After fixing a review comment, reply `@name Fixed in <commit>.` and never resolve someone else's thread.
+- Any GitHub update posted on my behalf must stick to verified facts; anything beyond a routine status note needs my sign-off.
+- After a straightforward review fix, post `@name Fixed in <commit>.` and never resolve someone else's thread; leave any real discussion to me.
 - Prove reachability before filing a bug; if it can be triggered in a released version, fix it no matter how rare.
 
 Here is what one of those rule files looks like:
@@ -196,7 +196,7 @@ Here is what one of those rule files looks like:
 4. **Without clear exit rules, review never converges.** Across six local-gate runs over two days, not one passed inside two rounds. Every edit to a test gave the next round something new to critique. A review gate needs severity-based pass rules, or you end up closing every run by hand.
 5. **Throughput is limited by how often I have to decide.** On the busiest day, I made over twenty calls across roughly sixty messages. Turning repeat decisions into written rules helps far more than faster models. Once "small review fixes skip the gate" became a rule, an entire class of interruptions disappeared.
 6. **Green checkmarks mean nothing until you check what ran.** A draft PR showed all green, yet CI had skipped tests and lint and finished in seconds. Once marked ready for review, the real suite ran for about 40 minutes. The local gate has the same blind spot: "passed" only means the diff matches the requirements you wrote. If the requirements are wrong, the gate cannot save you.
-7. **Approval doesn't carry into child sessions.** When I tell the Tech Lead "go ahead and push," that approval stays in its session; a remote `auto`-mode worker still gets blocked. Passing `full-access` to workers fixes pushing, at the cost of unlocking every shell command in that worker. To be clear, separating GitHub actions is a workflow convention rather than a hard security boundary: a `full-access` worker can run arbitrary shell commands and still has local GitHub credentials, so I rely on instructions (not scoped tokens) to keep comments, replies, and issue updates inside the Tech Lead session.
+7. **Approval doesn't carry into child sessions.** When I tell the Tech Lead "go ahead and push," that approval stays in its session; a remote `auto`-mode worker still gets blocked. Passing `full-access` to workers fixes pushing, at the cost of unlocking every shell command in that worker. To be clear, separating GitHub actions is a workflow convention rather than a hard security boundary: a `full-access` worker can run arbitrary shell commands and still has local GitHub credentials, so I rely on instructions (not scoped tokens) to keep PR descriptions, status notes, and issue updates inside the Tech Lead session.
 8. **Agents fail quietly.** One worker hit an error and sat idle for hours without saying anything. Now a scheduled job runs every 30 minutes and notifies the Tech Lead if any worker has errored or gone quiet for over an hour. When everything is healthy, it stays silent.
 9. **Long sessions forget old decisions.** After context compaction, the Tech Lead forgot a decision from nine days earlier and recommended the opposite. The decision was saved in a handoff file, but buried where nothing read it back. Now each feature has a single decision log with dates and verbatim quotes, and the Tech Lead reads it right after compaction before recommending anything.
 10. **The bottleneck moves to your teammates.** Opening four PRs in a day hits the same handful of reviewers. That is the real reason PRs have to stay small, descriptions have to be accurate, and multiple check layers have to run before you ask anyone for a review.
