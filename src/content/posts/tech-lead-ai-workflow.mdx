@@ -42,7 +42,7 @@ I have been building a distributed storage feature this way: 22 of 30 items on t
   alt="System overview showing Me, Tech Lead session, worker sessions on two hosts, cross-provider local gate, and GitHub"
 />
 
-I run all of these sessions in T3 Code, a desktop app that spawns and messages coding agents across machines. The interface between me and the Tech Lead is deliberately narrow: it sends up options with a recommendation, and I send back a decision.
+I run all of these sessions in [T3 Code](https://github.com/pingdotgg/t3code), an open-source desktop app that spawns and messages coding agents across machines. The interface between me and the Tech Lead is deliberately narrow: it sends up options with a recommendation, and I send back a decision.
 
 Boundary-wise, workers push their own branch and open the PR only after the local gate passes and the Tech Lead approves it. All GitHub comments, PR copy review, and tracking-issue updates go strictly through the Tech Lead. Before any branch is pushed from either machine, it has to pass a local review gate built with my open-source tool [review-bridge](https://github.com/fengjiachun/review-bridge), which hands the diff and a written set of requirements to a model from another provider.
 
@@ -174,6 +174,24 @@ Every rule exists because something went wrong once. Rules live in files the Tec
 - After fixing a review comment, reply `@name Fixed in <commit>.` and never resolve someone else's thread.
 - Prove reachability before filing a bug; if it can be triggered in a released version, fix it no matter how rare.
 
+Here is what one of those rule files looks like:
+
+```markdown
+# Rule: Skip local gate for small review fixes
+
+**Why:** Re-running the cross-provider gate after tiny teammate-requested edits
+added extra rounds and bloated test diffs without catching real bugs.
+
+**Scope:** Follow-up edits from teammate comments (renames, log wording, small
+error-handling tweaks) that do not change the design.
+
+**Rule:**
+
+- Apply the edit, run the affected tests, and push after Tech Lead review.
+- Re-run the local gate only if the comment changes control flow, state
+  transitions, or external behavior.
+```
+
 ## Ten Lessons
 
 1. **Changing the check method catches real bugs; repeating the same check doesn't.** The three biggest bugs caught in this project all came from different layers: multi-angle review caught a design flaw; the local gate (a model from another provider) caught a fix suggested by the Tech Lead that broke something else; a teammate noticed an error path still logged `"success"`. Running another round in the same layer mostly brings back opinions on test style.
@@ -197,10 +215,10 @@ You save a lot of time writing and checking code, and pay for it somewhere else:
 | Teammates' review time   | PRs arrive much faster than before, on the same small group of reviewers.                                                                                                  |
 | Tech Lead mistakes       | It has proposed bad fixes that I had to revert after the local gate flagged them, and overstated results (like reporting a draft PR's skipped-test green check as full CI). |
 | Non-converging gate runs | Two failed rounds still end with me making the call, so that review time is partly wasted.                                                                                 |
-| Tooling lock-in          | Session orchestration and remote hosts rely on T3 Code, the local gate relies on [review-bridge](https://github.com/fengjiachun/review-bridge), plus two model providers.  |
+| Tooling lock-in          | Session orchestration and remote hosts rely on [T3 Code](https://github.com/pingdotgg/t3code), the local gate relies on [review-bridge](https://github.com/fengjiachun/review-bridge), plus two model providers. |
 | Hardware                 | Each machine can only handle a few builds at once; more parallel tasks mean queuing or adding another box.                                                                 |
 
-I haven't added up the API bill yet. I'll update this post once I do.
+Everything runs on flat-rate subscriptions through existing agent CLIs rather than pay-per-token API billing: two top-tier plans at $200/month each ($400/month total). That is usually enough to cover this workflow without extra API spend.
 
 ## Where to Start
 
