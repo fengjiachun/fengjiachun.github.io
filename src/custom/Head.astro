@@ -8,3 +8,26 @@ type Props = {
   description: string;
 };
 ---
+
+<script
+  is:inline
+  data-goatcounter="https://fengjiachun.goatcounter.com/count"
+  async
+  src="https://gc.zgo.at/count.js"></script>
+<script>
+  let previousHref = location.href;
+  document.addEventListener("astro:after-swap", () => {
+    const gc = (
+      window as unknown as {
+        goatcounter?: {
+          count?: (vars?: { path?: string; referrer?: string }) => void;
+        };
+      }
+    ).goatcounter;
+    gc?.count?.({
+      path: location.pathname + location.search + location.hash,
+      referrer: previousHref,
+    });
+    previousHref = location.href;
+  });
+</script>
