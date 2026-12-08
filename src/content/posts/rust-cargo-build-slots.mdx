@@ -12,6 +12,10 @@ tags:
 description: "How a standalone flock-based cargo-slots shim keeps five parallel GreptimeDB git worktree agents from driving a 10-core / 16 GB Mac mini to load 69.85."
 ---
 
+import ThemedDiagram from "@/components/ThemedDiagram.astro";
+import flowLight from "@/assets/images/rust-cargo-build-slots/1-build-slots-flow.png";
+import flowDark from "@/assets/images/rust-cargo-build-slots/1-build-slots-flow-dark.png";
+
 Running five parallel coding agents in separate git worktrees of [GreptimeDB](https://github.com/GreptimeTeam/greptimedb) on my 10-core / 16 GB Mac mini without build throttling drove the 1-minute load average to 69.85 and made the host barely responsive. After putting a zero-dependency Python shim ([cargo-slots](https://github.com/fengjiachun/cargo-slots)) at `~/bin/cargo` ahead of `~/.cargo/bin`, I resumed all five worktrees on the same machine. Load settled at 5.78–7.32, with two builds running and two or three queued behind them.
 
 In [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/), I mentioned adding that Mac mini purely for more concurrent "build slots," without showing how build slots are enforced. This post covers the shim I run on that host: why git worktrees and prompt rules break down on large Rust workspaces, how an `flock`-backed `~/bin/cargo` wrapper coordinates isolated sessions, how I tuned concurrency for 10 cores and 16 GB of RAM, and the pitfalls that remain.
@@ -28,28 +32,11 @@ Backpressure has to sit below the agents, at the machine boundary. Placing a wra
 
 ## How the Build-Slot Shim Works
 
-```text
-worktree agents / make / zsh -c subshells
-                   │
-                   ▼
-            ~/bin/cargo (PATH)
-                   │
-      ┌────────────┴────────────┐
-      ▼                         ▼
-non-compiling (fmt,       compiling (build, check,
-metadata, tree) or        test, nextest, clippy, ...)
-CARGO_SLOT_HELD=1               │
-      │                         ▼
-      ▼                   flock(LOCK_EX | LOCK_NB)
-os.execv(real cargo)      on slot1..N.lock
-                            │              │
-                        got slot       all busy
-                            │              │
-                            ▼              ▼
-                  hold fd + HELD=1    publish waiting/<pid>.json
-                  CARGO_BUILD_JOBS=2  stderr heartbeat every 120s
-                  spawn real cargo    poll every 1s
-```
+<ThemedDiagram
+  light={flowLight}
+  dark={flowDark}
+  alt="Flow diagram showing parallel worktree agents calling ~/bin/cargo via PATH, where non-compiling commands or nested CARGO_SLOT_HELD=1 calls os.execv straight to real cargo while compiling subcommands contend for LOCK_EX flock slots (slot1..N.lock) to either run real cargo with CARGO_SLOT_HELD=1 and CARGO_BUILD_JOBS=2 or queue in waiting/<pid>.json with 120-second stderr heartbeats and 1-second polling"
+/>
 
 ### Compile-only interception
 
