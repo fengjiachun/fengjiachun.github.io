@@ -28,29 +28,29 @@ On a large Rust workspace like GreptimeDB, memory hits the wall before CPU does.
 
 The obvious first attempt is a rule in `AGENTS.md` or the worker task spec: "run at most two Cargo builds at a time." That fails immediately because isolated agent sessions cannot see each other. Worker A has no idea whether Workers B, C, and D are mid-link, and asking each session to inspect running processes before calling `cargo` wastes turns and still races.
 
-Backpressure has to sit below the agents, at the machine boundary. Placing a wrapper at `~/bin/cargo` ahead of `~/.cargo/bin` via `~/.zshenv` catches every `cargo` resolved through `PATH` (direct `cargo` commands, `make` recipes, `cargo-nextest`, `cargo sqlness`, and `cargo clippy`), including the non-interactive `zsh -c` subshells that coding agents spawn, which never source `~/.zshrc` or `~/.zprofile`.
+Backpressure has to sit below the agents, at the machine boundary. Placing a wrapper at `~/bin/cargo` ahead of `~/.cargo/bin` via `~/.zshenv` catches `cargo` calls resolved through `PATH` (direct `cargo` commands, `make` recipes, `cargo nextest`, `cargo sqlness`, and `cargo clippy`), including the non-interactive `zsh -c` subshells that coding agents spawn, which never source `~/.zshrc` or `~/.zprofile`.
 
 ## How the Build-Slot Shim Works
 
 <ThemedDiagram
   light={flowLight}
   dark={flowDark}
-  alt="Flow diagram showing parallel worktree agents calling ~/bin/cargo via PATH, where non-compiling commands or nested CARGO_SLOT_HELD=1 calls os.execv straight to real cargo while compiling subcommands contend for LOCK_EX flock slots (slot1..N.lock) to either run real cargo with CARGO_SLOT_HELD=1 and CARGO_BUILD_JOBS=2 or queue in waiting/<pid>.json with 120-second stderr heartbeats and 1-second polling"
+  alt="Flow diagram of ~/bin/cargo: non-compiling or nested calls os.execv straight to real cargo, while compiling commands try LOCK_EX flock slots to either run real cargo or queue in waiting with 120s stderr heartbeats until a slot frees"
 />
 
 ### Compile-only interception
 
 Only subcommands in the `COMPILING` allowlist take a slot: `build` (`b`), `check` (`c`), `test` (`t`), `nextest`, `clippy`, `run` (`r`), `bench`, `doc` (`d`), `install`, `rustc`, `rustdoc`, `fix`, `sqlness`, `fuzz`, `udeps`, `miri`, and `flamegraph`. The argument parser skips an optional leading `+toolchain` selector (such as `+nightly`) and global options, including the two-token flags (`--color`, `--config`, `-Z`, `-C`).
 
-This is an allowlist tuned to our workflow, not an exhaustive list of every Cargo subcommand or third-party plugin. Commands outside it (`fmt`, `metadata`, `tree`, `--version`, custom Cargo `[alias]` entries, or unlisted plugins such as `cargo llvm-cov`) call `os.execv` directly into the real `cargo`, leaving no Python wrapper behind; extend `COMPILING` if your repo relies on other compiling subcommands.
+This is an allowlist tuned to our workflow, not an exhaustive list of every Cargo subcommand or third-party plugin. Commands outside it (`fmt`, `metadata`, `tree`, `--version`, or unlisted plugins such as `cargo llvm-cov`) call `os.execv` directly into the real `cargo`, leaving no Python wrapper behind; extend `COMPILING` if your repo relies on other compiling subcommands. An alias like `cargo xtask` passes through too, and so may the builds it starts, since rustup puts its own `cargo` first in `PATH` for child processes.
 
 ### Kernel-owned `flock` locks
 
 Slots are persistent files under `~/.cache/cargo-slots/slot1.lock` through `slotN.lock`. To grab a slot, the shim tries a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on each file in turn. Once a lock succeeds, it updates holder metadata (`pid`, `cwd`, `cmd`, `start`, `label`) in place via `ftruncate` and `pwrite` on the locked descriptor and closes the other descriptors. It never unlinks a slot file, avoiding the classic race where two processes lock different inodes at the same path.
 
-The shim holds that descriptor open until the child `cargo` exits. If the shim crashes or takes a `kill -9`, the kernel drops the lock immediately with no stale lockfiles left behind. The slot frees right away, though an orphaned `cargo`/`rustc` child does not die with a `kill -9` on the shim, so a hard kill can briefly put three builds on the machine.
+The shim holds that descriptor open until the child `cargo` exits. If the shim crashes or takes a `kill -9`, the kernel drops the lock immediately with no stale lockfiles left behind. The slot frees right away, though an orphaned `cargo`/`rustc` child does not die with a `kill -9` on the shim, so a hard kill can leave three builds on the machine until the orphan finishes.
 
-For normal termination (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), the shim respects inherited `SIG_IGN` (so `nohup` builds survive hangups), queues signals during child launch to avoid orphaning a freshly spawned build, forwards them once the child is running, and terminates itself with the same signal if the child dies by signal (guarding uncatchable signals like `SIGKILL`).
+For normal termination (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), the shim preserves inherited `SIG_IGN` (so `nohup` builds survive hangups) and queues signals during child launch so a freshly spawned build is not orphaned. Once the child is running, the shim forwards signals to it, and if the child dies by a signal (including `SIGKILL`), the shim terminates itself with the same signal.
 
 ### Nested-call safety
 
@@ -64,7 +64,7 @@ Silent blocking works when a human is watching a terminal; it breaks AI coding a
 
 Two mechanisms keep the queue legible to both humans and agents:
 
-- **Waiter files and `cargo-slots`.** When all slots are busy, a blocked caller creates a hidden temp file in `~/.cache/cargo-slots/waiting/`, takes an exclusive `flock` on it, writes its metadata, and atomically renames it to `<pid>.json`. Symlinking `~/bin/cargo-slots` to the same script prints active holders and queued waiters. If a waiter dies without running its `finally` cleanup (for example via `kill -9`), the next `cargo-slots` call sees the file is no longer locked and unlinks it.
+- **Waiter files and `cargo-slots`.** When all slots are busy, a blocked caller creates a hidden temp file in `~/.cache/cargo-slots/waiting/`, takes an exclusive `flock` on it, writes its metadata, and atomically renames it to `<pid>.json`. Run under the name `cargo-slots`, the same script prints active holders and queued waiters. If a waiter dies without running its `finally` cleanup (for example via `kill -9`), the next `cargo-slots` call sees the file is no longer locked and unlinks it.
 - **Stderr heartbeats.** A blocked build writes `[build-slot] waiting: 2/2 busy — ...` to stderr right away, repeats with the elapsed wait time every 120 seconds, and prints `[build-slot] acquired slotN after ...` once it proceeds. Waiting agents immediately see that their command is queued behind specific builds rather than stuck.
 
 Environment variables control concurrency, fail-fast behavior, and labels:
@@ -79,7 +79,7 @@ Environment variables control concurrency, fail-fast behavior, and labels:
 | `CARGO_SLOT_LABEL` | `$T3_THREAD_TITLE` | Label shown in `cargo-slots` status and waiting heartbeats |
 | `CARGO_SLOT_REAL` | `~/.cargo/bin/cargo` | Override path to real `cargo` |
 | `CARGO_SLOT_DIR` | `~/.cache/cargo-slots` | Override lock and waiter directory (must be writable on a local filesystem) |
-| `CARGO_SLOT_HELD` | set by shim | Set to `1` for child processes so nested `cargo` calls pass through |
+| `CARGO_SLOT_HELD` | set by shim | Set to `1` for child processes so nested `cargo` calls pass through. Do not set it yourself. |
 
 ## Tuning for 10 Cores and 16 GB
 
@@ -93,11 +93,11 @@ Capping slot count alone was not enough on the Mac mini. With two slots and four
 | 2 slots, `CARGO_BUILD_JOBS=4` | ~16 | Still spiky and noticeably sluggish |
 | 2 slots, `CARGO_BUILD_JOBS=2` | 5.78–7.32 | Responsive; 2 builds active, 2–3 queued |
 
-Because the shim applies `CARGO_BUILD_JOBS` via `env.setdefault`, an explicit `CARGO_BUILD_JOBS` in the caller's environment or `-j N` on the command line still wins (note that an environment `CARGO_BUILD_JOBS` does override `build.jobs` in `.cargo/config.toml`). Cold builds at `-j2` on 10 cores are slower than an unthrottled solo build, while incremental checks after small edits stay fast and all five worktrees keep making steady progress where the unthrottled run stalled into swap.
+Because the shim applies `CARGO_BUILD_JOBS` via `env.setdefault`, an explicit `CARGO_BUILD_JOBS` in the caller's environment or `-j N` on the command line still wins. The shim's default does override `build.jobs` in `.cargo/config.toml`, because environment beats config. Cold builds at `-j2` on 10 cores are slower than an unthrottled solo build, while incremental checks after small edits stay fast and all five worktrees keep making steady progress where the unthrottled run stalled into swap.
 
 ## Setup, Inspection, and Rollback
 
-The full script (roughly 320 lines of standard-library Python 3.9+, with a 24-test `unittest` suite and macOS/Linux CI) lives in [github.com/fengjiachun/cargo-slots](https://github.com/fengjiachun/cargo-slots). It assumes rustup (`~/.cargo/bin/cargo`, overridable via `CARGO_SLOT_REAL`) and a POSIX `python3` in `PATH` (Command Line Tools on macOS).
+The full script (roughly 320 lines of standard-library Python 3.9+, with a 24-test `unittest` suite and macOS/Linux CI) lives in [github.com/fengjiachun/cargo-slots](https://github.com/fengjiachun/cargo-slots). It assumes rustup (`~/.cargo/bin/cargo`, overridable via `CARGO_SLOT_REAL`) and `python3` 3.9+ in `PATH` (Command Line Tools on macOS).
 
 Install by cloning and symlinking both names into `~/bin`:
 
@@ -153,7 +153,7 @@ And a queued worker sees heartbeats on stderr until a slot opens:
 [build-slot] acquired slot1 after 2m38s
 ```
 
-To roll back, remove the symlinks and delete the `path=(...)` line from `~/.zshenv`:
+To roll back, remove the symlinks, delete the `path=(...)` line from `~/.zshenv`, and remove `~/.local/share/cargo-slots` if you cloned it:
 
 ```bash
 rm -f ~/bin/cargo ~/bin/cargo-slots
@@ -165,10 +165,10 @@ Only run `rm -rf ~/.cache/cargo-slots` when no builds are running; deleting a he
 
 What the shim does not do, and what will still bite you:
 
-- **No shared `CARGO_TARGET_DIR`.** Pointing all worktrees at one shared `target/` directory looks attractive for saving disk space and reusing build artifacts. In practice, Cargo holds an exclusive lock on each profile build directory (such as `target/debug`). Two workers sharing `CARGO_TARGET_DIR` occupy both build slots and then serialize on Cargo's own lock *while holding both slots*, cutting effective concurrency in half (while differing branches and feature flags churn cached artifacts anyway). Keep per-worktree `target/` directories if you want two builds to overlap.
+- **No shared `CARGO_TARGET_DIR`.** Pointing all worktrees at one shared `target/` directory looks attractive for saving disk space and reusing build artifacts. In practice, Cargo holds an exclusive lock on each profile build directory (such as `target/debug`). Two workers sharing `CARGO_TARGET_DIR` occupy both build slots and then serialize on Cargo's own lock *while holding both slots*, cutting effective concurrency in half (and differing branches and feature flags churn cached artifacts anyway). Keep per-worktree `target/` directories if you want two builds to overlap.
 - **A slot is held for the whole command, not just compilation.** Starting a dev server with `cargo run`, or running a long `cargo test` or `cargo bench` suite, pins a slot until the process exits (and anything it spawns inherits `CARGO_SLOT_HELD=1`). Run long-lived servers with `CARGO_SLOT_DISABLE=1`, or compile first and launch the binary directly.
 - **Test-runner fan-out is still unbounded.** Build slots limit concurrent `cargo` invocations and cap `CARGO_BUILD_JOBS`, not the threads spawned once test binaries start running. Two concurrent `cargo nextest run` or `cargo test` commands can still launch dozens of heavy integration tests in parallel. Keep bounding test execution explicitly with `cargo nextest run -j 4` or `cargo test -- --test-threads=4`.
-- **IDE `rust-analyzer` can quietly occupy a slot.** If your editor inherits this `PATH`, `rust-analyzer`'s background `cargo check` runs through the shim too, either grabbing a slot on every save or queuing behind two long builds and stalling diagnostics. Keep IDE checks outside the slot pool with:
+- **IDE `rust-analyzer` can occupy a slot.** If your editor inherits this `PATH`, `rust-analyzer`'s background `cargo check` runs through the shim too, either grabbing a slot on every save or queuing behind two long builds and stalling diagnostics. Keep IDE checks outside the slot pool with:
 
   ```json
   "rust-analyzer.cargo.extraEnv": { "CARGO_SLOT_DISABLE": "1" }
@@ -183,8 +183,8 @@ What the shim does not do, and what will still bite you:
 
 `cargo-slots` stays small by rationing only local Cargo invocations through `PATH`. Three adjacent tools cover heavier or different needs:
 
-- **[`cargo-steward`](https://github.com/0xdoublesharp/cargo-steward)** combines a `rustc` wrapper and an optional `cargo` proxy to limit both concurrent compilers and whole builds, while also cleaning leaked debug objects, pruning idle worktree `target/` directories, and warm-starting new worktrees with copy-on-write clones. Reach for it if disk growth is as painful as RAM contention.
-- **[`heavy`](https://github.com/mokevnin/heavy)** is a cross-language machine-wide `flock` semaphore (`heavy -- go test ./...`, `heavy -- cargo build`) with Windows support and separate pools. Reach for it for polyglot repos where you are willing to wrap commands explicitly.
-- **[`remote_compilation_helper`](https://github.com/Dicklesworthstone/remote_compilation_helper)** (`rch`) intercepts heavy build commands through agent hooks and offloads them over SSH to remote worker hosts. Reach for it when you have a build fleet to route work to.
+- **[`cargo-steward`](https://github.com/0xdoublesharp/cargo-steward)** combines a `rustc` wrapper and an optional `cargo` proxy to limit both concurrent compilers and whole builds, while also cleaning leaked debug objects, pruning idle worktree `target/` directories, and warm-starting new worktrees with copy-on-write clones. Pick it if disk growth hurts as much as RAM contention.
+- **[`heavy`](https://github.com/mokevnin/heavy)** is a cross-language machine-wide `flock` semaphore (`heavy -- go test ./...`, `heavy -- cargo build`) with Windows support and separate pools. It fits polyglot repos where you are willing to wrap commands explicitly.
+- **[`remote_compilation_helper`](https://github.com/Dicklesworthstone/remote_compilation_helper)** (`rch`) intercepts heavy build commands through agent hooks and offloads them over SSH to remote worker hosts. Use it when you have a build fleet to route work to.
 
-On a single machine, `cargo-slots` also doubles as a capacity signal. When `waiting:` stays non-empty all afternoon, the workflow is genuinely build-bound and another box will buy throughput. That is why the remote Mac mini in [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/) exists.
+On a single machine, `cargo-slots` also doubles as a capacity signal. When `waiting:` stays non-empty all afternoon, the workflow is build-bound and another box will buy throughput. That is why the remote Mac mini in [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/) exists.
