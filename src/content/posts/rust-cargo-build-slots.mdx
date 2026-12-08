@@ -9,408 +9,195 @@ tags:
   - cargo
   - agents
   - workflow
-description: "How a 235-line flock-based ~/bin/cargo shim keeps five parallel GreptimeDB git worktree agents from driving a 10-core / 16 GB Mac mini to load 69.85."
+description: "How a standalone flock-based cargo-slots shim keeps five parallel GreptimeDB git worktree agents from driving a 10-core / 16 GB Mac mini to load 69.85."
 ---
 
-Running five parallel coding agents in separate git worktrees of [GreptimeDB](https://github.com/GreptimeTeam/greptimedb) on my 10-core / 16 GB Mac mini (`jeremy-mini`) without build throttling drove the 1-minute load average to **69.85** and made the host barely responsive. After putting a 235-line, zero-dependency Python shim at `~/bin/cargo` ahead of `~/.cargo/bin`, I resumed all five worktrees on the same machine. Load settled at **5.78–7.32**, with two builds active and two or three queued cleanly behind them.
+Running five parallel coding agents in separate git worktrees of [GreptimeDB](https://github.com/GreptimeTeam/greptimedb) on my 10-core / 16 GB Mac mini without build throttling drove the 1-minute load average to 69.85 and made the host barely responsive. After putting a zero-dependency Python shim ([cargo-slots](https://github.com/fengjiachun/cargo-slots)) at `~/bin/cargo` ahead of `~/.cargo/bin`, I resumed all five worktrees on the same machine. Load settled at 5.78–7.32, with two builds running and two or three queued behind them.
 
-In [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/), I mentioned adding that Mac mini purely for more concurrent "build slots," without showing how build slots are actually enforced. This post covers the shim I run on that host: why git worktrees and prompt rules fail on large Rust workspaces, how an `flock`-backed `~/bin/cargo` wrapper coordinates isolated sessions without a daemon, how I tuned concurrency for 10 cores and 16 GB of RAM, and the non-goals and pitfalls that come with it.
+In [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/), I mentioned adding that Mac mini purely for more concurrent "build slots," without showing how build slots are enforced. This post covers the shim I run on that host: why git worktrees and prompt rules break down on large Rust workspaces, how an `flock`-backed `~/bin/cargo` wrapper coordinates isolated sessions, how I tuned concurrency for 10 cores and 16 GB of RAM, and the pitfalls that remain.
 
 ## Why Worktrees and Prompt Rules Aren't Enough
 
 Git worktrees isolate files, branches, and `target/` directories. They do not isolate CPU, RAM, or disk.
 
-On a large Rust workspace like GreptimeDB, memory hits the wall before CPU does. Compiling crates in parallel already fans out `rustc` threads; once several worktrees hit debug linking at the same time, each concurrent build eats several gigabytes of RAM. Five workers finishing edits within a couple of minutes of each other all kick off `cargo check`, `cargo clippy`, or `cargo nextest`, and a 16 GB host drops straight into swap pressure and a runaway run queue — which is how 10 cores hit a load average of 69.85.
+On a large Rust workspace like GreptimeDB, memory hits the wall before CPU does. Compiling crates in parallel already keeps all cores busy; once several worktrees hit debug linking at the same time, each concurrent build can eat several gigabytes of RAM. Five workers finishing edits within a couple of minutes of each other all kick off `cargo check`, `cargo clippy`, or `cargo nextest`, and a 16 GB box drops straight into swap pressure and a runaway scheduler queue (which is how 10 cores reached a load average of 69.85).
 
-The obvious first attempt is a rule in `AGENTS.md` or the worker task spec: "run at most two Cargo builds at a time." That fails immediately because isolated agent sessions cannot see each other. Worker A has no idea whether Workers B, C, and D are mid-link, and asking each session to inspect running processes before calling `cargo` burns turns and still races.
+The obvious first attempt is a rule in `AGENTS.md` or the worker task spec: "run at most two Cargo builds at a time." That fails immediately because isolated agent sessions cannot see each other. Worker A has no idea whether Workers B, C, and D are mid-link, and asking each session to inspect running processes before calling `cargo` wastes turns and still races.
 
-Backpressure has to sit below the agents, at the machine boundary. Placing a thin wrapper at `~/bin/cargo` ahead of `~/.cargo/bin` via `~/.zshenv` catches every `cargo` invocation transparently — direct `cargo` commands, `make` recipes, `cargo-nextest`, `cargo sqlness`, and `cargo clippy` — including the non-interactive subshells (`zsh -c ...`) that coding agents spawn, which never source `~/.zshrc` or `~/.zprofile`.
+Backpressure has to sit below the agents, at the machine boundary. Placing a wrapper at `~/bin/cargo` ahead of `~/.cargo/bin` via `~/.zshenv` catches every `cargo` resolved through `PATH` (direct `cargo` commands, `make` recipes, `cargo-nextest`, `cargo sqlness`, and `cargo clippy`), including the non-interactive `zsh -c` subshells that coding agents spawn, which never source `~/.zshrc` or `~/.zprofile`.
 
 ## How the Build-Slot Shim Works
 
 ```text
-worktree agents / make / non-interactive subshells
-                      │
-                      ▼
-               ~/bin/cargo (PATH)
-                      │
-      ┌───────────────┴────────────────┐
-      │ non-compiling (fmt, metadata,  │ compiling (build, check, test,
-      │ tree) or CARGO_SLOT_HELD=1     │ nextest, clippy, sqlness, ...)
-      ▼                                ▼
-os.execv(real cargo)       flock(LOCK_EX|LOCK_NB) on slot{1,2}.lock
-                              │                        │
-                         got slot                  all busy
-                              │                        │
-                              ▼                        ▼
-                   hold fd + CARGO_SLOT_HELD=1    write waiting/<pid>.json
-                   CARGO_BUILD_JOBS=2 (default)   stderr heartbeat every 120s
-                   spawn ~/.cargo/bin/cargo       poll every 1s
+worktree agents / make / zsh -c subshells
+                   │
+                   ▼
+            ~/bin/cargo (PATH)
+                   │
+      ┌────────────┴────────────┐
+      ▼                         ▼
+non-compiling (fmt,       compiling (build, check,
+metadata, tree) or        test, nextest, clippy, ...)
+CARGO_SLOT_HELD=1               │
+      │                         ▼
+      ▼                   flock(LOCK_EX | LOCK_NB)
+os.execv(real cargo)      on slot1..N.lock
+                            │              │
+                        got slot       all busy
+                            │              │
+                            ▼              ▼
+                  hold fd + HELD=1    publish waiting/<pid>.json
+                  CARGO_BUILD_JOBS=2  stderr heartbeat every 120s
+                  spawn real cargo    poll every 1s
 ```
-
-Four design choices make this work reliably under autonomous agents without running a background daemon.
 
 ### Compile-only interception
 
-Only subcommands that actually invoke compilation or heavy build work acquire a slot: `build` (`b`), `check` (`c`), `test` (`t`), `nextest`, `clippy`, `run` (`r`), `bench`, `doc`, `install`, `sqlness`, `fuzz`, `udeps`, `miri`, and `flamegraph`. The argument parser skips an optional leading `+toolchain` selector (such as `+nightly`) and skips global flags, including the ones that take a separate value (`--color`, `--config`, `-Z`, `-C`).
+Only subcommands in the `COMPILING` allowlist take a slot: `build` (`b`), `check` (`c`), `test` (`t`), `nextest`, `clippy`, `run` (`r`), `bench`, `doc` (`d`), `install`, `rustc`, `rustdoc`, `fix`, `sqlness`, `fuzz`, `udeps`, `miri`, and `flamegraph`. The argument parser skips an optional leading `+toolchain` selector (such as `+nightly`) and global options, including the two-token flags (`--color`, `--config`, `-Z`, `-C`).
 
-Everything else — `cargo fmt`, `cargo metadata`, `cargo tree`, `cargo --version` — calls `os.execv` directly into `~/.cargo/bin/cargo`. Those commands never wait in line and leave no Python wrapper process running.
+This is an allowlist tuned to our workflow, not an exhaustive list of every Cargo subcommand or third-party plugin. Commands outside it (`fmt`, `metadata`, `tree`, `--version`, custom Cargo `[alias]` entries, or unlisted plugins such as `cargo llvm-cov`) call `os.execv` directly into the real `cargo`, leaving no Python wrapper behind; extend `COMPILING` if your repo relies on other compiling subcommands.
 
 ### Kernel-owned `flock` locks
 
-Slots are persistent files under `~/.cache/cargo-slots/slot1.lock` and `slot2.lock`. To grab a slot, the shim tries a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` across the slot files in turn. Once a lock succeeds, it records holder metadata (`pid`, `cwd`, `cmd`, `start`, `label`) in place using `ftruncate` and `pwrite` on the already-locked descriptor. It never unlinks a slot file, which avoids the classic race where two processes lock different inodes at the same path.
+Slots are persistent files under `~/.cache/cargo-slots/slot1.lock` through `slotN.lock`. To grab a slot, the shim tries a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on each file in turn. Once a lock succeeds, it updates holder metadata (`pid`, `cwd`, `cmd`, `start`, `label`) in place via `ftruncate` and `pwrite` on the locked descriptor and closes the other descriptors. It never unlinks a slot file, avoiding the classic race where two processes lock different inodes at the same path.
 
-The shim keeps that file descriptor open until the child `cargo` process exits. If an agent is cancelled, crashes, or takes a `kill -9`, the kernel closes the descriptor and releases the lock immediately. There are no stale lockfiles to clean up and no PID-liveness guesses to get wrong.
+The shim holds that descriptor open until the child `cargo` exits. If the shim crashes or takes a `kill -9`, the kernel drops the lock immediately with no stale lockfiles left behind. The slot frees right away, though an orphaned `cargo`/`rustc` child does not die with a `kill -9` on the shim, so a hard kill can briefly put three builds on the machine.
 
-While the child runs, the shim forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to it. If the child dies from a signal, the shim resets that signal to `SIG_DFL` and re-raises it on itself so `Ctrl-C` and `make` see proper signal termination rather than a plain non-zero exit code.
+For normal termination (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), the shim respects inherited `SIG_IGN` (so `nohup` builds survive hangups), queues signals during child launch to avoid orphaning a freshly spawned build, forwards them once the child is running, and terminates itself with the same signal if the child dies by signal (guarding uncatchable signals like `SIGKILL`).
 
 ### Nested-call safety
 
-Tools like `cargo nextest`, `cargo sqlness`, build scripts, and `make` recipes routinely invoke `cargo` again from inside an active build. If the inner `cargo` tried to acquire another slot, two active builds could deadlock waiting for a third slot that does not exist.
+Tools like `cargo nextest`, `cargo sqlness`, build scripts, and `make` recipes routinely invoke `cargo` again from inside an active build. If the inner `cargo` tried to acquire a second slot, two outer builds would deadlock waiting for a third slot that does not exist.
 
-Before spawning the real `cargo`, the shim sets `CARGO_SLOT_HELD=1` in the child environment. Any nested `cargo` invocation sees that variable and `os.execv`s straight through under its parent's slot.
+Before spawning the real `cargo`, the shim sets `CARGO_SLOT_HELD=1` in the child environment. Any nested `cargo` sees that variable and `os.execv`s straight through under its parent's slot.
 
 ### Queue visibility and agent-safe heartbeats
 
-Silent blocking is fine when a human is staring at a terminal; it breaks AI coding agents. If a shell command produces no output for three minutes while waiting for a slot, an agent assumes the build hung, kills it, and retries — or burns turns investigating a nonexistent hang.
+Silent blocking works when a human is watching a terminal; it breaks AI coding agents. If a shell command prints nothing for three minutes while waiting for a slot, an agent assumes the build hung, kills it, and retries, or wastes context diagnosing a nonexistent hang.
 
 Two mechanisms keep the queue legible to both humans and agents:
 
-- **Waiter files and `cargo-slots`.** When all slots are busy, a blocked caller creates `~/.cache/cargo-slots/waiting/<pid>.json` and takes an exclusive `flock` on it as well. Symlinking `~/bin/cargo-slots` to `~/bin/cargo` gives a status command that prints active holders and queued waiters. Locking the waiter file means that if a waiting process dies from `kill -9` before its `finally` block can unlink the file, the next `cargo-slots` call sees the lock is gone and cleans up the dead entry automatically.
-- **Stderr heartbeats.** A blocked build writes `[build-slot] waiting: 2/2 busy — ...` to stderr right away, repeats with the elapsed wait time every 120 seconds, and prints `[build-slot] acquired slotN after ...` as soon as it gets a slot. The waiting agent sees immediately that its command is queued behind specific builds rather than stuck.
+- **Waiter files and `cargo-slots`.** When all slots are busy, a blocked caller creates a hidden temp file in `~/.cache/cargo-slots/waiting/`, takes an exclusive `flock` on it, writes its metadata, and atomically renames it to `<pid>.json`. Symlinking `~/bin/cargo-slots` to the same script prints active holders and queued waiters. If a waiter dies without running its `finally` cleanup (for example via `kill -9`), the next `cargo-slots` call sees the file is no longer locked and unlinks it.
+- **Stderr heartbeats.** A blocked build writes `[build-slot] waiting: 2/2 busy — ...` to stderr right away, repeats with the elapsed wait time every 120 seconds, and prints `[build-slot] acquired slotN after ...` once it proceeds. Waiting agents immediately see that their command is queued behind specific builds rather than stuck.
 
-A few environment variables act as escape hatches and metadata hooks:
+Environment variables control concurrency, fail-fast behavior, and labels:
 
-| Variable | Effect |
-| -------- | ------ |
-| `CARGO_SLOT_DISABLE=1` | Bypass the shim completely (`os.execv` straight to real `cargo`) |
-| `CARGO_SLOT_WAIT=0` | Fail fast with exit code `75` (`EX_TEMPFAIL`) when all slots are busy |
-| `CARGO_SLOT_LABEL` | Tag the holder in `cargo-slots` and heartbeats (falls back to `T3_THREAD_TITLE`) |
-| `CARGO_SLOT_REAL` | Override the path to real `cargo` (default `~/.cargo/bin/cargo`) |
-| `CARGO_SLOT_DIR` | Override the lock and waiter directory (default `~/.cache/cargo-slots`) |
-| `CARGO_SLOT_HELD=1` | Set automatically for child processes so nested `cargo` calls pass through |
+| Variable | Default | Effect |
+| -------- | ------- | ------ |
+| `CARGO_SLOTS` | `2` | Maximum concurrent slots (export the same value everywhere, e.g. in `~/.zshenv`) |
+| `CARGO_SLOT_JOBS` | `2` | Default `CARGO_BUILD_JOBS` via `env.setdefault`; set to `""` to let Cargo decide |
+| `CARGO_SLOT_REPORT_EVERY` | `120` | Seconds between waiting heartbeats |
+| `CARGO_SLOT_WAIT` | unset | Set to `0` to fail fast with exit code `75` (`EX_TEMPFAIL`) when busy |
+| `CARGO_SLOT_DISABLE` | unset | Set to `1` to bypass the shim via `os.execv` |
+| `CARGO_SLOT_LABEL` | `$T3_THREAD_TITLE` | Label shown in `cargo-slots` status and waiting heartbeats |
+| `CARGO_SLOT_REAL` | `~/.cargo/bin/cargo` | Override path to real `cargo` |
+| `CARGO_SLOT_DIR` | `~/.cache/cargo-slots` | Override lock and waiter directory (must be writable on a local filesystem) |
+| `CARGO_SLOT_HELD` | set by shim | Set to `1` for child processes so nested `cargo` calls pass through |
 
 ## Tuning for 10 Cores and 16 GB
 
-Capping slot count alone was not enough on `jeremy-mini`. With two slots open and four Cargo jobs per slot (`CARGO_BUILD_JOBS=4`), two concurrent GreptimeDB builds still spiked load to roughly **16** and made the machine feel noticeably sluggish.
+Capping slot count alone was not enough on the Mac mini. With two slots and four Cargo jobs per slot (`CARGO_BUILD_JOBS=4`), two concurrent GreptimeDB builds still spiked load to roughly 16 and made the machine feel sluggish.
 
-`CARGO_BUILD_JOBS` only caps how many crates Cargo compiles concurrently, not total threads. Each `rustc` invocation spawns codegen-unit and LLVM threads, linkers run multi-threaded, and the same 16 GB host is also running agent processes, test binaries, and OS services. Dropping the default to `SLOTS = 2` and `CARGO_BUILD_JOBS = 2` (applied via `env.setdefault`, so an explicit caller override still wins) was the sweet spot:
+`CARGO_BUILD_JOBS` caps Cargo's jobserver, which covers `rustc` and its codegen threads. It does not cover multi-threaded linkers, build scripts that ignore the jobserver, or the test binaries that start once compilation finishes. On a 16 GB host, those also compete with coding agent runtimes and OS services. Keeping two slots and dropping `CARGO_SLOT_JOBS` from 4 to 2 settled the host down:
 
-| Configuration on `jeremy-mini` (10 cores / 16 GB) | 1-min load average | Host behavior |
-| ------------------------------------------------- | -----------------: | ------------- |
+| Configuration on the Mac mini (10 cores / 16 GB) | 1-min load average | Host behavior |
+| ------------------------------------------------ | -----------------: | ------------- |
 | 5 GreptimeDB worktrees, no build slots | 69.85 | Crawled under link RAM and scheduler contention |
-| `SLOTS = 2`, `CARGO_BUILD_JOBS = 4` | ~16 | Still spiky and noticeably sluggish |
-| `SLOTS = 2`, `CARGO_BUILD_JOBS = 2` | 5.78–7.32 | Responsive; 2 builds active, 2–3 queued cleanly |
+| 2 slots, `CARGO_BUILD_JOBS=4` | ~16 | Still spiky and noticeably sluggish |
+| 2 slots, `CARGO_BUILD_JOBS=2` | 5.78–7.32 | Responsive; 2 builds active, 2–3 queued |
 
-At `2 slots × 2 jobs`, all five GreptimeDB worktrees ran continuously without wedging SSH, T3 Code worker messages, or non-compiling `cargo` commands. Individual builds take slightly longer wall-clock time than an unthrottled solo build, but aggregate throughput across five agents went up because builds stopped thrashing each other into swap.
+Because the shim applies `CARGO_BUILD_JOBS` via `env.setdefault`, an explicit `CARGO_BUILD_JOBS` in the caller's environment or `-j N` on the command line still wins (note that an environment `CARGO_BUILD_JOBS` does override `build.jobs` in `.cargo/config.toml`). Cold builds at `-j2` on 10 cores are slower than an unthrottled solo build, while incremental checks after small edits stay fast and all five worktrees keep making steady progress where the unthrottled run stalled into swap.
 
-## Setup, Script, and Rollback
+## Setup, Inspection, and Rollback
 
-Installation takes three commands and one block in `~/.zshenv`.
+The full script (roughly 320 lines of standard-library Python 3.9+, with a 24-test `unittest` suite and macOS/Linux CI) lives in [github.com/fengjiachun/cargo-slots](https://github.com/fengjiachun/cargo-slots). It assumes rustup (`~/.cargo/bin/cargo`, overridable via `CARGO_SLOT_REAL`) and a POSIX `python3` in `PATH` (Command Line Tools on macOS).
 
-First, save the script below to `~/bin/cargo`, make it executable, and create the `cargo-slots` symlink:
+Install by cloning and symlinking both names into `~/bin`:
+
+```bash
+git clone https://github.com/fengjiachun/cargo-slots ~/.local/share/cargo-slots
+mkdir -p ~/bin
+ln -sf ~/.local/share/cargo-slots/cargo-slots ~/bin/cargo-slots
+ln -sf cargo-slots ~/bin/cargo
+```
+
+Or pull the single script directly with `curl`:
 
 ```bash
 mkdir -p ~/bin
-chmod +x ~/bin/cargo
-ln -sf ~/bin/cargo ~/bin/cargo-slots
+curl -fsSL https://raw.githubusercontent.com/fengjiachun/cargo-slots/main/cargo-slots -o ~/bin/cargo-slots
+chmod +x ~/bin/cargo-slots
+ln -sf cargo-slots ~/bin/cargo
 ```
 
-Next, put `~/bin` ahead of `~/.cargo/bin` in `~/.zshenv`, after `. "$HOME/.cargo/env"`. Using zsh's `${path:#$HOME/bin}` removes any existing `~/bin` entry before prepending it, so nested shells do not accumulate duplicate `PATH` entries:
+Then put `~/bin` ahead of `~/.cargo/bin` in `~/.zshenv`, after `. "$HOME/.cargo/env"`. Using zsh's `${path:#$HOME/bin}` removes any existing `~/bin` entry before prepending it so nested shells do not accumulate duplicates:
 
 ```zsh file="~/.zshenv"
 . "$HOME/.cargo/env"
-
-# Put ~/bin ahead of ~/.cargo/bin for cargo build slots
 path=("$HOME/bin" ${path:#$HOME/bin})
 ```
 
-Verify that a fresh non-interactive subshell resolves `cargo` to the shim:
+Verify from a bare environment so the check proves `~/.zshenv` (not your current shell's `PATH`) did the work:
 
 ```bash
-zsh -c 'which cargo'
+env -i HOME="$HOME" zsh -c 'which cargo'
 # /Users/<you>/bin/cargo
 ```
 
-(On hosts where agents spawn non-interactive `bash` subshells instead of `zsh`, `~/.bashrc` is not sourced by default, so prepend `~/bin` via your runner's `PATH` or `BASH_ENV`.)
+On hosts where agents spawn non-interactive `bash -c` subshells, bash reads no startup file by default: set `PATH` in whatever launches your agents, or point `BASH_ENV` at a file that prepends `~/bin`.
 
-Here is the complete, portable `~/bin/cargo` shim — 235 lines of standard-library Python with no external dependencies:
-
-```python file="~/bin/cargo"
-#!/usr/bin/python3
-"""Machine-wide cargo build slots.
-
-Compiling subcommands take one of SLOTS slot locks before running the real
-cargo; everything else is exec'd straight through. Installed as ~/bin/cargo;
-~/bin/cargo-slots is a symlink to this file and prints the status.
-
-Env: CARGO_SLOT_DISABLE=1 bypass; CARGO_SLOT_WAIT=0 fail fast (exit 75);
-CARGO_SLOT_HELD=1 set for the child (nested cargo passes through);
-CARGO_SLOT_REAL / CARGO_SLOT_DIR override the real cargo and the slot dir;
-CARGO_SLOT_LABEL names the holder (else T3_THREAD_TITLE).
-Undo: remove ~/bin/cargo, ~/bin/cargo-slots, and the PATH block in ~/.zshenv.
-"""
-import fcntl
-import json
-import os
-import signal
-import subprocess
-import sys
-import time
-
-HOME = os.path.expanduser("~")
-REAL = os.environ.get("CARGO_SLOT_REAL") or os.path.join(HOME, ".cargo/bin/cargo")
-DIR = os.environ.get("CARGO_SLOT_DIR") or os.path.join(HOME, ".cache/cargo-slots")
-WAIT_DIR = os.path.join(DIR, "waiting")
-SLOTS = 2
-REPORT_EVERY = 120
-COMPILING = {
-    "build", "b", "check", "c", "test", "t", "nextest", "clippy", "run", "r",
-    "bench", "doc", "install", "sqlness", "fuzz", "udeps", "miri", "flamegraph",
-}
-# cargo global options that take a separate value before the subcommand.
-VALUE_FLAGS = {"--color", "--config", "-Z", "-C"}
-
-
-def subcommand(args):
-    i = 1 if args and args[0].startswith("+") else 0
-    while i < len(args):
-        a = args[i]
-        if a in VALUE_FLAGS:
-            i += 2
-        elif a.startswith("-"):
-            i += 1
-        else:
-            return a
-    return None
-
-
-def dur(secs):
-    s = int(secs)
-    if s < 60:
-        return "%ds" % s
-    if s < 3600:
-        return "%dm%02ds" % (s // 60, s % 60)
-    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
-
-
-def short(cmd, n=70):
-    return cmd if len(cmd) <= n else cmd[: n - 1] + "…"
-
-
-def label():
-    for k in ("CARGO_SLOT_LABEL", "T3_THREAD_TITLE"):
-        if os.environ.get(k):
-            return os.environ[k]
-    return ""
-
-
-def record(args, **extra):
-    r = {"pid": os.getpid(), "cwd": os.getcwd(),
-         "cmd": " ".join(["cargo"] + args), "start": time.time(),
-         "label": label()}
-    r.update(extra)
-    return json.dumps(r).encode()
-
-
-def slot_path(n):
-    return os.path.join(DIR, "slot%d.lock" % n)
-
-
-def read_json(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
-
-
-def locked_by_other(path):
-    """True if someone holds an exclusive flock on path."""
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
-
-
-def describe(n):
-    r = read_json(slot_path(n))
-    if not r:
-        return "slot%d: ?" % n
-    lab = " [%s]" % r["label"] if r.get("label") else ""
-    return "slot%d: %s %s%s since %s" % (
-        n, os.path.basename(r["cwd"]), short(r["cmd"]), lab,
-        time.strftime("%H:%M", time.localtime(r["start"])))
-
-
-def busy_line(waited=None):
-    head = "waiting" if waited is None else "waiting (%s)" % dur(waited)
-    return "[build-slot] %s: %d/%d busy — %s" % (
-        head, SLOTS, SLOTS, "; ".join(describe(n) for n in range(1, SLOTS + 1)))
-
-
-def say(msg):
-    sys.stderr.write(msg + "\n")
-    sys.stderr.flush()
-
-
-def acquire(args):
-    """Return (slot number, fd holding its lock)."""
-    os.makedirs(WAIT_DIR, exist_ok=True)
-    fds = [os.open(slot_path(n), os.O_RDWR | os.O_CREAT, 0o644)
-           for n in range(1, SLOTS + 1)]
-    t0 = time.monotonic()
-    wait_file = wait_fd = None
-    next_report = 0
-    try:
-        while True:
-            for n, fd in enumerate(fds, 1):
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                os.ftruncate(fd, 0)
-                os.pwrite(fd, record(args), 0)
-                for other in fds:
-                    if other != fd:
-                        os.close(other)
-                waited = time.monotonic() - t0
-                if wait_file:
-                    say("[build-slot] acquired slot%d after %s" % (n, dur(waited)))
-                return n, fd
-            waited = time.monotonic() - t0
-            if os.environ.get("CARGO_SLOT_WAIT") == "0":
-                say(busy_line())
-                sys.exit(75)
-            if wait_file is None:
-                wait_file = os.path.join(WAIT_DIR, "%d.json" % os.getpid())
-                wait_fd = os.open(wait_file, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-                fcntl.flock(wait_fd, fcntl.LOCK_EX)
-                os.write(wait_fd, record(args, waiting_since=time.time()))
-            if waited >= next_report:
-                say(busy_line(waited if next_report else None))
-                next_report += REPORT_EVERY
-            time.sleep(1)
-    finally:
-        if wait_file:
-            try:
-                os.unlink(wait_file)
-            except OSError:
-                pass
-            os.close(wait_fd)
-
-
-def run(args):
-    _slot, _fd = acquire(args)  # fd stays open (and locked) until we exit
-    env = dict(os.environ, CARGO_SLOT_HELD="1")
-    env.setdefault("CARGO_BUILD_JOBS", "2")
-    child = subprocess.Popen([REAL] + args, env=env)
-    forward = lambda sig, _frame: child.send_signal(sig)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sig, forward)
-    rc = child.wait()
-    if rc < 0:
-        signal.signal(-rc, signal.SIG_DFL)
-        os.kill(os.getpid(), -rc)
-        return 128 - rc
-    return rc
-
-
-def status():
-    now = time.time()
-    for n in range(1, SLOTS + 1):
-        p = slot_path(n)
-        r = read_json(p) if locked_by_other(p) else None
-        if r is None:
-            print("slot%d: free" % n)
-            continue
-        print("slot%d: busy %s  pid %s  %s%s\n       cwd %s" % (
-            n, dur(now - r["start"]), r["pid"], short(r["cmd"], 100),
-            "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
-    waiters = []
-    try:
-        names = sorted(os.listdir(WAIT_DIR))
-    except OSError:
-        names = []
-    for name in names:
-        p = os.path.join(WAIT_DIR, name)
-        if not locked_by_other(p):
-            try:
-                os.unlink(p)  # waiter died without cleaning up
-            except OSError:
-                pass
-            continue
-        r = read_json(p)
-        if r:
-            waiters.append(r)
-    if not waiters:
-        print("waiting: none")
-    for r in sorted(waiters, key=lambda r: r["waiting_since"]):
-        print("waiting: pid %s  waited %s  %s%s\n         cwd %s" % (
-            r["pid"], dur(now - r["waiting_since"]), short(r["cmd"], 100),
-            "  [%s]" % r["label"] if r.get("label") else "", r["cwd"]))
-    return 0
-
-
-def main():
-    if os.path.basename(sys.argv[0]) == "cargo-slots":
-        return status()
-    args = sys.argv[1:]
-    if (os.environ.get("CARGO_SLOT_DISABLE") == "1"
-            or os.environ.get("CARGO_SLOT_HELD") == "1"
-            or subcommand(args) not in COMPILING):
-        os.execv(REAL, [REAL] + args)
-    return run(args)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-```
-
-When two builds are running and two more are queued, `cargo-slots` prints the live state in this format:
+When two builds are running and a third is waiting, `cargo-slots` prints the queue state:
 
 ```text
 $ cargo-slots
-slot1: busy 3m12s  pid 48219  cargo nextest run -p metric-engine -j 4  [metric-engine-scan]
-       cwd /path/to/worktrees/greptimedb/metric-engine-scan
-slot2: busy 1m47s  pid 48304  cargo clippy -p catalog --all-targets  [catalog-ddl]
-       cwd /path/to/worktrees/greptimedb/catalog-ddl
-waiting: pid 48411  waited 42s  cargo check -p frontend --tests  [frontend-export]
-         cwd /path/to/worktrees/greptimedb/frontend-export
-waiting: pid 48462  waited 19s  cargo nextest run -p mito2 -j 4  [mito-l0-merge]
-         cwd /path/to/worktrees/greptimedb/mito-l0-merge
+slot1: busy 3m12s  pid 48219  cargo nextest run -p storage -j 4  [compaction]
+       cwd /src/worktrees/compaction
+slot2: busy 1m47s  pid 48304  cargo clippy --all-targets  [catalog-ddl]
+       cwd /src/worktrees/catalog-ddl
+waiting: pid 48411  waited 42s  cargo check --tests  [export]
+         cwd /src/worktrees/export
 ```
 
 And a queued worker sees heartbeats on stderr until a slot opens:
 
 ```text
-[build-slot] waiting: 2/2 busy — slot1: metric-engine-scan cargo nextest run -p metric-engine -j 4 [metric-engine-scan] since 14:22; slot2: catalog-ddl cargo clippy -p catalog --all-targets [catalog-ddl] since 14:24
-[build-slot] waiting (2m00s): 2/2 busy — slot1: metric-engine-scan cargo nextest run -p metric-engine -j 4 [metric-engine-scan] since 14:22; slot2: catalog-ddl cargo clippy -p catalog --all-targets [catalog-ddl] since 14:24
+[build-slot] waiting: 2/2 busy — slot1: compaction cargo nextest run -p storage -j 4 [compaction] since 14:22; slot2: catalog-ddl cargo clippy --all-targets [catalog-ddl] since 14:24
+[build-slot] waiting (2m00s): 2/2 busy — slot1: compaction cargo nextest run -p storage -j 4 [compaction] since 14:22; slot2: catalog-ddl cargo clippy --all-targets [catalog-ddl] since 14:24
 [build-slot] acquired slot1 after 2m38s
 ```
 
-To undo the entire setup cleanly, delete the shim, symlink, and cache directory in one command, then remove the `path=(...)` block from `~/.zshenv`:
+To roll back, remove the symlinks and delete the `path=(...)` line from `~/.zshenv`:
 
 ```bash
-rm -f ~/bin/cargo ~/bin/cargo-slots && rm -rf ~/.cache/cargo-slots
+rm -f ~/bin/cargo ~/bin/cargo-slots
 ```
+
+Only run `rm -rf ~/.cache/cargo-slots` when no builds are running; deleting a held lock file lets new builds create and lock a fresh inode, bypassing the limit.
 
 ## Non-Goals and Pitfalls
 
-A 235-line `PATH` shim stays simple by drawing hard boundaries. Six things it deliberately does not do — or that will bite you if you forget them:
+What the shim does not do, and what will still bite you:
 
-- **No shared `CARGO_TARGET_DIR`.** Pointing all worktrees at a single shared `target/` directory looks attractive for saving disk space and reusing build artifacts. In practice, Cargo holds an exclusive directory lock on `target/` while building. Two workers sharing `CARGO_TARGET_DIR` will occupy both build slots and then serialize on Cargo's own lock *while holding both slots*, cutting effective concurrency in half (while differing branches and feature flags thrash cached artifacts anyway). Keep per-worktree `target/` directories if you want two builds to overlap.
-- **Test-runner fan-out is still unbounded.** Build slots limit concurrent `cargo` invocations and cap `CARGO_BUILD_JOBS`, not the threads spawned once test binaries start running. Two concurrent `cargo test` or `cargo nextest run` commands can still launch dozens of heavy integration tests simultaneously. Keep bounding test execution explicitly with `cargo nextest run -j 4` or `cargo test -- --test-threads=4`.
-- **IDE `rust-analyzer` can quietly occupy a slot.** If your editor inherits `PATH` with `~/bin` first, `rust-analyzer`'s background `cargo check` runs through the shim too — either grabbing a slot away from agents on every save or queuing behind two long builds and stalling diagnostics. Export `CARGO_SLOT_DISABLE=1` in your editor's `rust-analyzer` environment if you want IDE checks outside the slot pool.
-- **Already-running shells keep their old `PATH`.** Editing `~/.zshenv` only takes effect in newly spawned shells. Long-lived terminal tabs and already-running agent sessions retain the `PATH` snapshot they started with and will keep invoking `~/.cargo/bin/cargo` directly until restarted (or until you call `~/bin/cargo` explicitly).
-- **Queueing is non-FIFO 1-second polling.** Waiters sleep for one second and race on `flock` when a slot opens, so ordering is not strictly FIFO. With two to five local workers and multi-minute Rust builds, strict fairness is not worth running a daemon or maintaining a mutable queue file.
-- **Per-worktree `target/` directories still need disk hygiene.** Separate `target/` directories avoid Cargo lock contention at a steep disk cost. On GreptimeDB, active worktree `target/` directories with debug symbols and integration binaries can reach **100–500 GB** and starve the host disk or wedge Docker if left behind. Build slots protect CPU and RAM, not free space — delete worktrees and `target/` directories as soon as their PRs merge.
+- **No shared `CARGO_TARGET_DIR`.** Pointing all worktrees at one shared `target/` directory looks attractive for saving disk space and reusing build artifacts. In practice, Cargo holds an exclusive lock on each profile build directory (such as `target/debug`). Two workers sharing `CARGO_TARGET_DIR` occupy both build slots and then serialize on Cargo's own lock *while holding both slots*, cutting effective concurrency in half (while differing branches and feature flags churn cached artifacts anyway). Keep per-worktree `target/` directories if you want two builds to overlap.
+- **A slot is held for the whole command, not just compilation.** Starting a dev server with `cargo run`, or running a long `cargo test` or `cargo bench` suite, pins a slot until the process exits (and anything it spawns inherits `CARGO_SLOT_HELD=1`). Run long-lived servers with `CARGO_SLOT_DISABLE=1`, or compile first and launch the binary directly.
+- **Test-runner fan-out is still unbounded.** Build slots limit concurrent `cargo` invocations and cap `CARGO_BUILD_JOBS`, not the threads spawned once test binaries start running. Two concurrent `cargo nextest run` or `cargo test` commands can still launch dozens of heavy integration tests in parallel. Keep bounding test execution explicitly with `cargo nextest run -j 4` or `cargo test -- --test-threads=4`.
+- **IDE `rust-analyzer` can quietly occupy a slot.** If your editor inherits this `PATH`, `rust-analyzer`'s background `cargo check` runs through the shim too, either grabbing a slot on every save or queuing behind two long builds and stalling diagnostics. Keep IDE checks outside the slot pool with:
 
-Beyond keeping a 16 GB machine usable, `cargo-slots` gives you a concrete capacity signal. When `waiting:` stays non-empty all afternoon, you are no longer guessing whether your workflow is build-bound — that is the exact point where adding a second host, like the remote Mac mini in [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/), actually buys throughput.
+  ```json
+  "rust-analyzer.cargo.extraEnv": { "CARGO_SLOT_DISABLE": "1" }
+  ```
+
+- **Already-running interactive shells keep their old `PATH`.** Agents that spawn a fresh `zsh -c` per command pick up `~/.zshenv` on the next command. Open terminal tabs, and any long-lived process that execs `cargo` directly without going through a new `zsh`, keep their old `PATH` until restarted.
+- **Ctrl-C reaches interactive builds twice.** The terminal delivers `SIGINT` to the whole process group and the shim forwards its own copy. That is harmless for `cargo build` or `cargo check`, but matters for `cargo run` binaries that treat a second `SIGINT` as a forced quit.
+- **Queueing is non-FIFO 1-second polling.** Waiters sleep for one second and race on `flock` when a slot opens, so ordering is not strictly FIFO. For two to five local workers running multi-minute Rust builds, strict fairness is not worth maintaining a background daemon or a mutable queue file.
+- **Per-worktree `target/` directories still need disk hygiene.** Separate `target/` directories avoid Cargo lock contention at a real disk cost. Across several active GreptimeDB worktrees, `target/` directories with debug symbols and integration binaries can pile up to 100–500 GB combined and starve the host disk or wedge Docker if left behind. Build slots protect CPU and RAM, not free space; prune worktrees and `target/` directories as soon as their PRs merge.
+
+## When to Use Something Else
+
+`cargo-slots` stays small by rationing only local Cargo invocations through `PATH`. Three adjacent tools cover heavier or different needs:
+
+- **[`cargo-steward`](https://github.com/0xdoublesharp/cargo-steward)** combines a `rustc` wrapper and an optional `cargo` proxy to limit both concurrent compilers and whole builds, while also cleaning leaked debug objects, pruning idle worktree `target/` directories, and warm-starting new worktrees with copy-on-write clones. Reach for it if disk growth is as painful as RAM contention.
+- **[`heavy`](https://github.com/mokevnin/heavy)** is a cross-language machine-wide `flock` semaphore (`heavy -- go test ./...`, `heavy -- cargo build`) with Windows support and separate pools. Reach for it for polyglot repos where you are willing to wrap commands explicitly.
+- **[`remote_compilation_helper`](https://github.com/Dicklesworthstone/remote_compilation_helper)** (`rch`) intercepts heavy build commands through agent hooks and offloads them over SSH to remote worker hosts. Reach for it when you have a build fleet to route work to.
+
+On a single machine, `cargo-slots` also doubles as a capacity signal. When `waiting:` stays non-empty all afternoon, the workflow is genuinely build-bound and another box will buy throughput. That is why the remote Mac mini in [One Tech Lead, Many Workers](/posts/tech-lead-ai-workflow/) exists.
